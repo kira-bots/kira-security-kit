@@ -40,16 +40,7 @@ jobs:
         with:
           cache-read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: Compile Android, Desktop, and iOS klibs + run unit tests
-        run: |
-          ./gradlew \
-            :security-secrets:compileAndroidMain :security-crypto:compileAndroidMain :security-net:compileAndroidMain :security-keystore:compileAndroidMain :security-oauth-redirect:compileAndroidMain \
-            :security-secrets:desktopTest :security-crypto:desktopTest :security-net:desktopTest :security-keystore:desktopTest :security-oauth-redirect:desktopTest \
-            :security-secrets:compileKotlinIosArm64 :security-secrets:compileKotlinIosSimulatorArm64 \
-            :security-crypto:compileKotlinIosArm64 :security-crypto:compileKotlinIosSimulatorArm64 \
-            :security-net:compileKotlinIosArm64 :security-net:compileKotlinIosSimulatorArm64 \
-            :security-keystore:compileKotlinIosArm64 :security-keystore:compileKotlinIosSimulatorArm64 \
-            :security-oauth-redirect:compileKotlinIosArm64 :security-oauth-redirect:compileKotlinIosSimulatorArm64 \
-            --continue
+        run: ./gradlew compileAndroidMain desktopTest compileKotlinIosArm64 compileKotlinIosSimulatorArm64 --continue
 
   secret-scan:
     name: Secret scan (gitleaks)

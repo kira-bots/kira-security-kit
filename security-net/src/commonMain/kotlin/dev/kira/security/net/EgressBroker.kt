@@ -237,10 +237,10 @@ class EgressBroker(
     ): NetOutcome<UrlReadResult> {
         val normalizedMethod = method.trim().uppercase()
         if (normalizedMethod !in setOf("GET", "POST", "PUT", "PATCH")) {
-            return NetNetOutcome.Failure(NetError.InvalidRequest("unsupported webhook HTTP method: $method"))
+            return NetOutcome.Failure(NetError.InvalidRequest("unsupported webhook HTTP method: $method"))
         }
         val origin = Origin.parse(url)
-            ?: return NetNetOutcome.Failure(NetError.InvalidRequest("malformed webhook URL"))
+            ?: return NetOutcome.Failure(NetError.InvalidRequest("malformed webhook URL"))
         val allowlisted = policy.decide(EgressPurpose.WEBHOOK, origin) is EgressDecision.Allowed
         if (!allowlisted && origin.isCleartext) {
             log.record(
@@ -249,7 +249,7 @@ class EgressBroker(
                     EgressResult.BLOCKED, status = null, denialReason = DenialReason.CLEARTEXT_NOT_ALLOWED,
                 ),
             )
-            return NetNetOutcome.Failure(NetError.Policy("${DenialReason.CLEARTEXT_NOT_ALLOWED}"))
+            return NetOutcome.Failure(NetError.Policy("${DenialReason.CLEARTEXT_NOT_ALLOWED}"))
         }
         if (!allowlisted && pinnedTransport != null) {
             val hops = UrlReader.PinnedHops(guard, PinnedHttpFetcher(pinnedTransport)) { orig, m, result, status, reason ->
