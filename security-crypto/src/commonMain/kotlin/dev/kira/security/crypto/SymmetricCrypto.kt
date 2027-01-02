@@ -15,6 +15,7 @@ import com.ionspin.kotlin.crypto.pwhash.crypto_pwhash_OPSLIMIT_MODERATE
 import com.ionspin.kotlin.crypto.pwhash.crypto_pwhash_SALTBYTES
 import com.ionspin.kotlin.crypto.pwhash.crypto_pwhash_argon2id_ALG_ARGON2ID13
 import dev.kira.security.common.SecurityRandom
+import kotlinx.coroutines.CancellationException
 
 /**
  * Authenticated symmetric encryption (XChaCha20-Poly1305-IETF), keyed BLAKE2b subkey derivation,
@@ -31,10 +32,10 @@ object SymmetricCrypto {
         require(masterKey.size == KEY_BYTES) { "masterKey must be $KEY_BYTES bytes" }
         Ed25519.ready()
         return GenericHash.genericHash(
-            message = context.toUByteArray(),
+            message = context.asUByteArray(),
             requestedHashLength = KEY_BYTES,
-            key = masterKey.toUByteArray(),
-        ).toByteArray()
+            key = masterKey.asUByteArray(),
+        ).asByteArray()
     }
 
     /** Encrypts [plaintext] with XChaCha20-Poly1305-IETF. Output format: `[24-byte nonce || ciphertext+16-byte tag]`. */
@@ -48,11 +49,11 @@ object SymmetricCrypto {
         require(nonce.size == crypto_aead_xchacha20poly1305_ietf_NPUBBYTES) { "nonce must be $NONCE_BYTES bytes" }
         Ed25519.ready()
         val ct = AuthenticatedEncryptionWithAssociatedData.xChaCha20Poly1305IetfEncrypt(
-            message = plaintext.toUByteArray(),
-            associatedData = associatedData.toUByteArray(),
-            nonce = nonce.toUByteArray(),
-            key = key.toUByteArray(),
-        ).toByteArray()
+            message = plaintext.asUByteArray(),
+            associatedData = associatedData.asUByteArray(),
+            nonce = nonce.asUByteArray(),
+            key = key.asUByteArray(),
+        ).asByteArray()
         return nonce + ct
     }
 
@@ -69,11 +70,13 @@ object SymmetricCrypto {
         val ct = sealed.copyOfRange(NONCE_BYTES, sealed.size)
         return try {
             AuthenticatedEncryptionWithAssociatedData.xChaCha20Poly1305IetfDecrypt(
-                ciphertextAndTag = ct.toUByteArray(),
-                associatedData = associatedData.toUByteArray(),
-                nonce = nonce.toUByteArray(),
-                key = key.toUByteArray(),
-            ).toByteArray()
+                ciphertextAndTag = ct.asUByteArray(),
+                associatedData = associatedData.asUByteArray(),
+                nonce = nonce.asUByteArray(),
+                key = key.asUByteArray(),
+            ).asByteArray()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: AeadCorrupedOrTamperedDataException) {
             null
         } catch (_: Exception) {
@@ -95,11 +98,11 @@ object SymmetricCrypto {
         require(nonce.size == IETF_NONCE_BYTES) { "nonce must be $IETF_NONCE_BYTES bytes" }
         Ed25519.ready()
         val ct = AuthenticatedEncryptionWithAssociatedData.chaCha20Poly1305IetfEncrypt(
-            message = plaintext.toUByteArray(),
-            associatedData = associatedData.toUByteArray(),
-            nonce = nonce.toUByteArray(),
-            key = key.toUByteArray(),
-        ).toByteArray()
+            message = plaintext.asUByteArray(),
+            associatedData = associatedData.asUByteArray(),
+            nonce = nonce.asUByteArray(),
+            key = key.asUByteArray(),
+        ).asByteArray()
         return nonce + ct
     }
 
@@ -116,11 +119,13 @@ object SymmetricCrypto {
         val ct = sealed.copyOfRange(IETF_NONCE_BYTES, sealed.size)
         return try {
             AuthenticatedEncryptionWithAssociatedData.chaCha20Poly1305IetfDecrypt(
-                ciphertextAndTag = ct.toUByteArray(),
-                associatedData = associatedData.toUByteArray(),
-                nonce = nonce.toUByteArray(),
-                key = key.toUByteArray(),
-            ).toByteArray()
+                ciphertextAndTag = ct.asUByteArray(),
+                associatedData = associatedData.asUByteArray(),
+                nonce = nonce.asUByteArray(),
+                key = key.asUByteArray(),
+            ).asByteArray()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: AeadCorrupedOrTamperedDataException) {
             null
         } catch (_: Exception) {
@@ -144,10 +149,10 @@ object SymmetricCrypto {
         return PasswordHash.pwhash(
             outputLength = KEY_BYTES,
             password = passphrase,
-            salt = salt.toUByteArray(),
+            salt = salt.asUByteArray(),
             opsLimit = profile.opsLimit,
             memLimit = profile.memLimit,
             algorithm = crypto_pwhash_argon2id_ALG_ARGON2ID13,
-        ).toByteArray()
+        ).asByteArray()
     }
 }

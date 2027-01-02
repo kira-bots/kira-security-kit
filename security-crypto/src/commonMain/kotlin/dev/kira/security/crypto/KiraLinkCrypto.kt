@@ -48,27 +48,43 @@ object KiraLinkCrypto {
         plaintext: ByteArray,
         timestampSecs: Long,
         reqId: String = "req_${SecurityRandom.random.nextBytes(12).toHex()}",
-        ephemeralSecretKey: ByteArray = SecurityRandom.random.nextBytes(32),
+        ephemeralSecretKey: ByteArray? = null,
     ): SealedClientRequest {
-        require(ephemeralSecretKey.size == 32) { "ephemeral secret key must be 32 bytes" }
         val hostEdPub = decodeHex(hostEd25519PubkeyHex)
         require(hostEdPub.size == 32) { "host Ed25519 public key must be 32 bytes" }
+        require(deviceSecretKey.size == 64) { "device Ed25519 secret key must be 64 bytes" }
+        if (ephemeralSecretKey != null) {
+            require(ephemeralSecretKey.size == 32) { "ephemeral secret key must be 32 bytes" }
+        }
 
         Ed25519.ready()
-        val hostX25519Pub = Signature.ed25519PkToCurve25519(hostEdPub.toUByteArray()).toByteArray()
-        val ephPub = ScalarMultiplication.scalarMultiplicationBase(ephemeralSecretKey.toUByteArray()).toByteArray()
-        val shared = ScalarMultiplication.scalarMultiplication(
-            ephemeralSecretKey.toUByteArray(),
-            hostX25519Pub.toUByteArray(),
-        ).toByteArray()
+        val ownedEphemeral = if (ephemeralSecretKey == null) SecurityRandom.random.nextBytes(32) else null
+        val ephSk = ephemeralSecretKey ?: ownedEphemeral!!
+        val ephPub: ByteArray
+        val shared: ByteArray
+        try {
+            val hostX25519Pub = Signature.ed25519PkToCurve25519(hostEdPub.asUByteArray()).asByteArray()
+            ephPub = ScalarMultiplication.scalarMultiplicationBase(ephSk.asUByteArray()).asByteArray()
+            shared = ScalarMultiplication.scalarMultiplication(
+                ephSk.asUByteArray(),
+                hostX25519Pub.asUByteArray(),
+            ).asByteArray()
+        } finally {
+            ownedEphemeral?.fill(0)
+        }
 
-        val reqKey = deriveKey("kira-link-v1-c2d", shared, ephPub, hostEdPub)
-        val respKey = deriveKey("kira-link-v1-d2c", shared, ephPub, hostEdPub)
-        shared.fill(0)
-
+        var reqKey: ByteArray? = null
+        var respKey: ByteArray? = null
+        var succeeded = false
         return try {
+            try {
+                reqKey = deriveKey("kira-link-v1-c2d", shared, ephPub, hostEdPub)
+                respKey = deriveKey("kira-link-v1-d2c", shared, ephPub, hostEdPub)
+            } finally {
+                shared.fill(0)
+            }
             val aad = "kira-link-v1:$nodeId:$reqId".encodeToByteArray()
-            val sealedBytes = SymmetricCrypto.encrypt(plaintext = plaintext, key = reqKey, associatedData = aad)
+            val sealedBytes = SymmetricCrypto.encrypt(plaintext = plaintext, key = reqKey!!, associatedData = aad)
             val ephPubHex = ephPub.toHex()
             val sigInput = clientSignatureInput(nodeId, reqId, timestampSecs, ephPubHex, sealedBytes)
             val signatureHex = Ed25519.sign(sigInput, deviceSecretKey).toHex()
@@ -81,10 +97,11 @@ object KiraLinkCrypto {
                 ephPubHex = ephPubHex,
                 sealedB64 = Base64.encode(sealedBytes),
                 signatureHex = signatureHex,
-                respKey = respKey,
-            )
+                respKey = respKey!!,
+            ).also { succeeded = true }
         } finally {
-            reqKey.fill(0)
+            reqKey?.fill(0)
+            if (!succeeded) respKey?.fill(0)
         }
     }
 
@@ -97,6 +114,7 @@ object KiraLinkCrypto {
         sealedB64: String,
         signatureHex: String,
     ): ByteArray? {
+        if (respKey.size != SymmetricCrypto.KEY_BYTES) return null
         val hostEdPub = runCatching { decodeHex(hostEd25519PubkeyHex) }.getOrNull() ?: return null
         val sigBytes = runCatching { decodeHex(signatureHex) }.getOrNull() ?: return null
         val sealedBytes = runCatching { Base64.decode(sealedB64) }.getOrNull() ?: return null
@@ -127,28 +145,35 @@ object KiraLinkCrypto {
         val sigInput = clientSignatureInput(req.nodeId, req.reqId, req.timestampSecs, req.ephPubHex, sealedBytes)
         if (!Ed25519.verify(sig, sigInput, devPub)) return null
 
-        val hostX25519Sk = Signature.ed25519SkToCurve25519(hostEd25519SecretKey.toUByteArray()).toByteArray()
         val ephPub = decodeHex(req.ephPubHex)
-        val shared = ScalarMultiplication.scalarMultiplication(
-            hostX25519Sk.toUByteArray(),
-            ephPub.toUByteArray(),
-        ).toByteArray()
-        hostX25519Sk.fill(0)
+        val hostX25519Sk = Signature.ed25519SkToCurve25519(hostEd25519SecretKey.asUByteArray()).asByteArray()
+        val shared = try {
+            ScalarMultiplication.scalarMultiplication(
+                hostX25519Sk.asUByteArray(),
+                ephPub.asUByteArray(),
+            ).asByteArray()
+        } finally {
+            hostX25519Sk.fill(0)
+        }
 
-        val reqKey = deriveKey("kira-link-v1-c2d", shared, ephPub, hostEd25519PublicKey)
-        val respKey = deriveKey("kira-link-v1-d2c", shared, ephPub, hostEd25519PublicKey)
-        shared.fill(0)
-
+        var reqKey: ByteArray? = null
+        var respKey: ByteArray? = null
         return try {
+            try {
+                reqKey = deriveKey("kira-link-v1-c2d", shared, ephPub, hostEd25519PublicKey)
+                respKey = deriveKey("kira-link-v1-d2c", shared, ephPub, hostEd25519PublicKey)
+            } finally {
+                shared.fill(0)
+            }
             val aad = "kira-link-v1:${req.nodeId}:${req.reqId}".encodeToByteArray()
-            val opened = SymmetricCrypto.decrypt(sealedBytes, reqKey, aad) ?: return null
-            val respSealed = SymmetricCrypto.encrypt(replyPlaintext, respKey, aad)
+            val opened = SymmetricCrypto.decrypt(sealedBytes, reqKey!!, aad) ?: return null
+            val respSealed = SymmetricCrypto.encrypt(replyPlaintext, respKey!!, aad)
             val respSigInput = daemonResponseSignatureInput(req.nodeId, req.reqId, respSealed)
             val respSigHex = Ed25519.sign(respSigInput, hostEd25519SecretKey).toHex()
             opened to (Base64.encode(respSealed) to respSigHex)
         } finally {
-            reqKey.fill(0)
-            respKey.fill(0)
+            reqKey?.fill(0)
+            respKey?.fill(0)
         }
     }
 

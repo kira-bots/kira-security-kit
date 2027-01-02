@@ -75,6 +75,17 @@ class KiraLinkCryptoTest {
                 signatureHex = respSigHex,
             ),
         )
+        // Wrong respKey length must return null cleanly rather than throwing.
+        assertNull(
+            KiraLinkCrypto.openResponse(
+                nodeId = sealed.nodeId,
+                reqId = sealed.reqId,
+                hostEd25519PubkeyHex = hostPubHex,
+                respKey = ByteArray(16),
+                sealedB64 = respSealedB64,
+                signatureHex = respSigHex,
+            ),
+        )
         sealed.zeroize()
     }
 }

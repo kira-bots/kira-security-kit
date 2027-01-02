@@ -50,13 +50,26 @@ import kotlin.coroutines.resumeWithException
 internal object NetworkPinnedTransport : PinnedTransport {
     private val queue = dispatch_queue_create("dev.kira.net.pinned", null)
 
-    override suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection {
+    override suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection =
+        open(address = address, port = port, useTls = tlsServerName != null, tlsServerName = tlsServerName)
+
+    override suspend fun open(
+        address: IpAddress,
+        port: Int,
+        useTls: Boolean,
+        tlsServerName: String?,
+    ): PinnedConnection {
         val parameters = nw_parameters_create()
         val stack = nw_parameters_copy_default_protocol_stack(parameters)
         nw_protocol_stack_set_transport_protocol(stack, nw_tcp_create_options())
-        if (tlsServerName != null) {
+        if (useTls) {
             val tls = nw_tls_create_options()
-            sec_protocol_options_set_tls_server_name(nw_tls_copy_sec_protocol_options(tls), tlsServerName)
+            val sni = tlsServerName
+                ?.let(Origin::canonicalHost)
+                ?.takeIf { it.isNotEmpty() && IpAddress.parse(it) == null }
+            if (sni != null) {
+                sec_protocol_options_set_tls_server_name(nw_tls_copy_sec_protocol_options(tls), sni)
+            }
             nw_protocol_stack_prepend_application_protocol(stack, tls)
         }
         nw_parameters_set_prefer_no_proxy(parameters, true)
@@ -103,7 +116,9 @@ internal object NetworkPinnedTransport : PinnedTransport {
     }
 
     private class Connection(private val connection: nw_connection_t) : PinnedConnection {
+        private val stateLock = dev.kira.security.common.SecurityLock()
         private var ended = false
+        private var pendingError: IOException? = null
 
         override suspend fun write(bytes: ByteArray) {
             if (bytes.isEmpty()) return
@@ -126,7 +141,20 @@ internal object NetworkPinnedTransport : PinnedTransport {
         }
 
         override suspend fun read(max: Int): ByteArray? {
-            if (ended) return null
+            val prior = stateLock.withLock {
+                val err = pendingError
+                if (err != null) {
+                    pendingError = null
+                    ended = true
+                    err
+                } else if (ended) {
+                    Unit
+                } else {
+                    null
+                }
+            }
+            if (prior is IOException) throw prior
+            if (prior === Unit) return null
             return suspendCancellableCoroutine<ByteArray?> { cont ->
                 val settleLock = dev.kira.security.common.SecurityLock()
                 var settled = false
@@ -139,19 +167,46 @@ internal object NetworkPinnedTransport : PinnedTransport {
                         if (settled || !cont.isActive) false else { settled = true; true }
                     }
                     if (!claimed) return@nw_connection_receive
-                    val bytes = mutableListOf<ByteArray>()
+                    val chunks = mutableListOf<ByteArray>()
+                    var totalSize = 0
                     if (content != null) {
                         dispatch_data_apply(content) { _, _, buffer, size ->
-                            if (buffer != null && size > 0u) bytes += buffer.reinterpret<ByteVar>().readBytes(size.convert())
+                            if (buffer != null && size > 0u) {
+                                val chunk = buffer.reinterpret<ByteVar>().readBytes(size.convert())
+                                chunks += chunk
+                                totalSize += chunk.size
+                            }
                             true
                         }
                     }
-                    val all = bytes.fold(ByteArray(0)) { acc, b -> acc + b }
+                    val all = when (chunks.size) {
+                        0 -> ByteArray(0)
+                        1 -> chunks[0]
+                        else -> ByteArray(totalSize).also { out ->
+                            var pos = 0
+                            for (chunk in chunks) {
+                                chunk.copyInto(out, destinationOffset = pos)
+                                pos += chunk.size
+                            }
+                        }
+                    }
                     when {
-                        error != null && all.isEmpty() -> cont.resumeWithException(ioError(error, "receive failed"))
+                        error != null && all.isEmpty() -> {
+                            stateLock.withLock { ended = true }
+                            cont.resumeWithException(ioError(error, "receive failed"))
+                        }
+                        error != null -> {
+                            stateLock.withLock {
+                                pendingError = ioError(error, "receive failed")
+                                ended = true
+                            }
+                            cont.resume(all)
+                        }
                         else -> {
-                            if (isComplete || error != null) ended = true
-                            cont.resume(if (all.isEmpty() && ended) null else all)
+                            if (isComplete) {
+                                stateLock.withLock { ended = true }
+                            }
+                            cont.resume(if (all.isEmpty() && isComplete) null else all)
                         }
                     }
                 }
@@ -159,6 +214,7 @@ internal object NetworkPinnedTransport : PinnedTransport {
         }
 
         override fun close() {
+            stateLock.withLock { ended = true }
             nw_connection_set_state_changed_handler(connection, null)
             nw_connection_cancel(connection)
         }

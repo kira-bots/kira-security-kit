@@ -46,7 +46,10 @@ class WindowsDpapiSecretStore(
     override suspend fun delete(ref: SecretRef) = locked { files.delete(ref.value) }
 
     override suspend fun list(prefix: String): List<SecretRef> = locked {
-        files.refs().filter { it.startsWith(prefix) }.sorted().map(::SecretRef)
+        files.refs()
+            .filter { it.startsWith(prefix) }
+            .sorted()
+            .mapNotNull { runCatching { SecretRef(it) }.getOrNull() }
     }
 
     private fun entropy(ref: SecretRef) = "dev.kira.secrets:${ref.value}".encodeToByteArray()

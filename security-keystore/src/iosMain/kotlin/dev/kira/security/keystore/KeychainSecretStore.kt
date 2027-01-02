@@ -59,7 +59,6 @@ import platform.Security.errSecMissingEntitlement
 import platform.Security.errSecSuccess
 import platform.Security.kSecAttrAccessGroup
 import platform.Security.kSecAttrAccessible
-import platform.Security.kSecAttrAccessGroup
 import platform.Security.kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 import platform.Security.kSecAttrAccount
 import platform.Security.kSecAttrService
@@ -148,7 +147,9 @@ class KeychainSecretStore(
                             (0 until CFArrayGetCount(array).toInt()).mapNotNull { i ->
                                 val item: CFDictionaryRef = CFArrayGetValueAtIndex(array, i.convert())!!.reinterpret()
                                 CFDictionaryGetValue(item, kSecAttrAccount)?.let { kString(it.reinterpret()) }
-                            }.filter { it.startsWith(prefix) }.sorted().map(::SecretRef)
+                            }.filter { it.startsWith(prefix) }
+                                .sorted()
+                                .mapNotNull { runCatching { SecretRef(it) }.getOrNull() }
                         } finally {
                             CFRelease(array)
                         }

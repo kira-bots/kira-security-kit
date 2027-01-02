@@ -4,6 +4,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import platform.Foundation.NSURL
@@ -65,11 +66,13 @@ class IosOAuthBrowser(
     }
 
     private fun dismissHttpsSafari() {
-        val safari = activeHttpsSafari ?: return
-        activeHttpsSafari = null
-        activeHttpsDelegate = null
         platform.darwin.dispatch_async(platform.darwin.dispatch_get_main_queue()) {
-            safari.dismissViewControllerAnimated(true, null)
+            val safari = activeHttpsSafari
+            if (safari != null) {
+                activeHttpsSafari = null
+                activeHttpsDelegate = null
+                safari.dismissViewControllerAnimated(true, null)
+            }
         }
     }
 }
@@ -95,16 +98,20 @@ private class IosLoopbackRedirect(
             return withContext(Dispatchers.IO) {
                 while (isActive && !dismissed.isCompleted) {
                     val connection = listener.accept(POLL_MS) ?: continue
-                    val head = connection.readHead(LoopbackHttp.MAX_REQUEST_HEAD, READ_TIMEOUT_MS)
-                    val query = head?.let { LoopbackHttp.redirectQuery(it, path) }?.takeIf { "code" in it || "error" in it }
-                    connection.write(if (query != null) LoopbackHttp.response(200, donePage) else LoopbackHttp.response(404, ""))
-                    connection.close()
+                    val query = try {
+                        val head = connection.readHead(LoopbackHttp.MAX_REQUEST_HEAD, READ_TIMEOUT_MS)
+                        val parsed = head?.let { LoopbackHttp.redirectQuery(it, path) }?.takeIf { "code" in it || "error" in it }
+                        connection.write(if (parsed != null) LoopbackHttp.response(200, donePage) else LoopbackHttp.response(404, ""))
+                        parsed
+                    } finally {
+                        connection.close()
+                    }
                     if (query != null) return@withContext query
                 }
                 null
             }
         } finally {
-            withContext(Dispatchers.Main) {
+            withContext(NonCancellable + Dispatchers.Main) {
                 safari?.dismissViewControllerAnimated(true, null)
                 safari = null
                 delegate = null

@@ -62,9 +62,12 @@ class MacKeychainSecretStore(
             val out = PointerByReference()
             when (val status = Sec.lib.SecItemCopyMatching(query, out)) {
                 ERR_ITEM_NOT_FOUND -> null
-                0 -> withCf(CFDataRef(out.value)) { d ->
-                    val n = d.length
-                    if (n == 0) ByteArray(0) else d.bytePtr.getByteArray(0, n)
+                0 -> {
+                    val ptr = out.value ?: return@withDict null
+                    withCf(CFDataRef(ptr)) { d ->
+                        val n = d.length
+                        if (n == 0) ByteArray(0) else d.bytePtr.getByteArray(0, n)
+                    }
                 }
                 else -> fail(status, "read")
             }
@@ -87,11 +90,16 @@ class MacKeychainSecretStore(
             val out = PointerByReference()
             when (val status = Sec.lib.SecItemCopyMatching(query, out)) {
                 ERR_ITEM_NOT_FOUND -> emptyList()
-                0 -> withCf(CFArrayRef(out.value)) { array ->
-                    (0 until array.count).mapNotNull { i ->
-                        val item = CFDictionaryRef(array.getValueAtIndex(i))
-                        item.getValue(sec("kSecAttrAccount"))?.let { CFStringRef(it).stringValue() }
-                    }.filter { it.startsWith(prefix) }.sorted().map(::SecretRef)
+                0 -> {
+                    val ptr = out.value ?: return@withDict emptyList()
+                    withCf(CFArrayRef(ptr)) { array ->
+                        (0 until array.count).mapNotNull { i ->
+                            val item = CFDictionaryRef(array.getValueAtIndex(i))
+                            item.getValue(sec("kSecAttrAccount"))?.let { CFStringRef(it).stringValue() }
+                        }.filter { it.startsWith(prefix) }
+                            .sorted()
+                            .mapNotNull { runCatching { SecretRef(it) }.getOrNull() }
+                    }
                 }
                 else -> fail(status, "list")
             }

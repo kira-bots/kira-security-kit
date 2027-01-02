@@ -1,10 +1,11 @@
 package dev.kira.security.net
 
 import io.ktor.http.Url
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
+import kotlin.time.TimeSource
 
 /**
  * A byte stream to one address, for untrusted URL reads where the platform HTTP stack cannot be told which
@@ -26,6 +27,21 @@ class PinnedConnectException(message: String) : IOException(message)
 fun interface PinnedTransport {
     /** Connects to [address] and [port] only: no name resolution happens here. */
     suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection
+
+    /**
+     * Connects to [address] and [port] with explicit [useTls] so HTTPS to literal IP addresses
+     * keeps TLS enabled while omitting TLS SNI (RFC 6066 §3).
+     */
+    suspend fun open(
+        address: IpAddress,
+        port: Int,
+        useTls: Boolean,
+        tlsServerName: String?,
+    ): PinnedConnection = open(
+        address = address,
+        port = port,
+        tlsServerName = if (useTls) (tlsServerName ?: address.toString()) else null,
+    )
 }
 
 /** The platform's pinned transport where its HTTP stack cannot pin (Apple); null where it can (OkHttp). */
@@ -92,27 +108,49 @@ class PinnedHttpFetcher(
             else -> throw EgressDeniedException(DenialReason.UNSUPPORTED_SCHEME, url.protocol.name)
         }
         require(addresses.isNotEmpty()) { "no approved address" }
-        val host = url.host
+        require(maxBodyBytes >= 0L) { "maxBodyBytes must be non-negative" }
+        val canonicalHost = Origin.canonicalHost(url.host)
+        if (canonicalHost.isEmpty() || canonicalHost.any { it == '\r' || it == '\n' || it.isWhitespace() || it == '[' || it == ']' }) {
+            throw IOException("malformed host")
+        }
+        // RFC 6066 §3: literal IPv4 and IPv6 addresses are not permitted in the TLS SNI host_name extension.
+        val tlsServerName = if (https && IpAddress.parse(canonicalHost) == null) canonicalHost else null
+        val candidates = addresses.take(MAX_CONNECT_ATTEMPTS)
+        val totalConnectBudgetMs = maxOf(
+            connectTimeoutMillis,
+            minOf(connectTimeoutMillis.coerceAtMost(Long.MAX_VALUE / 2) * 2, MAX_TOTAL_CONNECT_MILLIS),
+        )
+        val connectStart = TimeSource.Monotonic.markNow()
+        var timedOutMs = 0L
         var lastError: Throwable? = null
-        for (address in addresses) {
+        for (address in candidates) {
+            val elapsedMs = maxOf(connectStart.elapsedNow().inWholeMilliseconds, timedOutMs)
+            val remainingBudgetMs = totalConnectBudgetMs - elapsedMs
+            if (remainingBudgetMs <= 0L) {
+                lastError = lastError ?: IOException("connect timed out")
+                break
+            }
+            val attemptTimeoutMs = minOf(connectTimeoutMillis, remainingBudgetMs)
             val connection = try {
-                withTimeout(connectTimeoutMillis) { transport.open(address, url.port, if (https) host else null) }
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                lastError = IOException("connect timed out")
-                continue
+                withTimeoutOrNull(attemptTimeoutMs) {
+                    transport.open(address, url.port, useTls = https, tlsServerName = tlsServerName)
+                }
             } catch (e: IOException) {
                 lastError = e
                 continue
             }
+            if (connection == null) {
+                timedOutMs += attemptTimeoutMs
+                lastError = IOException("connect timed out")
+                continue
+            }
             try {
-                return withTimeout(requestTimeoutMillis) {
-                    exchange(connection, method, url, maxBodyBytes, body, contentType, extraHeaders)
-                }
+                return withTimeoutOrNull(requestTimeoutMillis) {
+                    exchange(connection, method, url, canonicalHost, maxBodyBytes, body, contentType, extraHeaders)
+                } ?: throw IOException("request timed out")
             } catch (e: PinnedConnectException) {
                 lastError = e
                 continue
-            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                throw IOException("request timed out")
             } finally {
                 connection.close()
             }
@@ -124,12 +162,13 @@ class PinnedHttpFetcher(
         connection: PinnedConnection,
         method: String,
         url: Url,
+        canonicalHost: String,
         maxBodyBytes: Long,
         body: ByteArray?,
         contentType: String?,
         extraHeaders: Map<String, String>,
     ): PinnedResponse {
-        val headerBytesOut = requestBytes(method, url, body, contentType, extraHeaders)
+        val headerBytesOut = requestBytes(method, url, canonicalHost, body, contentType, extraHeaders)
         val payload = if (body != null && body.isNotEmpty()) headerBytesOut + body else headerBytesOut
         connection.write(payload)
         val reader = Reader(connection)
@@ -209,6 +248,7 @@ class PinnedHttpFetcher(
     private fun requestBytes(
         method: String,
         url: Url,
+        canonicalHost: String,
         body: ByteArray?,
         contentType: String?,
         extraHeaders: Map<String, String>,
@@ -220,7 +260,7 @@ class PinnedHttpFetcher(
             if (ct.any { it == '\r' || it == '\n' }) throw IOException("malformed content-type header")
         }
         val defaultPort = if (url.protocol.name == "https") 443 else 80
-        val hostHeader = (if (':' in url.host) "[${url.host}]" else url.host) +
+        val hostHeader = (if (':' in canonicalHost) "[$canonicalHost]" else canonicalHost) +
             if (url.port != defaultPort) ":${url.port}" else ""
         for ((k, v) in extraHeaders) {
             if (!isRfc7230Token(k)) throw IOException("malformed header name")
@@ -310,6 +350,8 @@ class PinnedHttpFetcher(
     }
 
     private companion object {
+        const val MAX_CONNECT_ATTEMPTS = 8
+        const val MAX_TOTAL_CONNECT_MILLIS = 20_000L
         val BLOCKED_REQUEST_HEADERS = setOf("host", "connection", "accept-encoding", "content-length", "transfer-encoding")
     }
 }

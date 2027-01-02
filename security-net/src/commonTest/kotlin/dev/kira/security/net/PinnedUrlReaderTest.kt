@@ -1,9 +1,16 @@
 package dev.kira.security.net
 
+import io.ktor.http.Url
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -14,15 +21,29 @@ import kotlin.test.assertTrue
  * address between the check and the connection.
  */
 class PinnedUrlReaderTest {
-    private class Opened(val address: String, val port: Int, val tlsServerName: String?, val request: StringBuilder)
+    private class Opened(
+        val address: String,
+        val port: Int,
+        val useTls: Boolean,
+        val tlsServerName: String?,
+        val request: StringBuilder,
+    )
 
     /** Answers by address with a scripted raw HTTP response, delivered in small pieces. */
     private class RecordingTransport(private val responses: Map<String, String>) : PinnedTransport {
         val opened = mutableListOf<Opened>()
 
-        override suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection {
+        override suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection =
+            open(address, port, useTls = tlsServerName != null, tlsServerName = tlsServerName)
+
+        override suspend fun open(
+            address: IpAddress,
+            port: Int,
+            useTls: Boolean,
+            tlsServerName: String?,
+        ): PinnedConnection {
             val request = StringBuilder()
-            opened += Opened(address.toString(), port, tlsServerName, request)
+            opened += Opened(address.toString(), port, useTls, tlsServerName, request)
             val response = responses[address.toString()] ?: throw IOException("connection refused")
             var bytes = response.encodeToByteArray()
             return object : PinnedConnection {
@@ -303,5 +324,137 @@ class PinnedUrlReaderTest {
         val wireReq = okTransport.opened.last().request.toString()
         assertTrue("Transfer-Encoding" !in wireReq, "Transfer-Encoding must never be forwarded: $wireReq")
         assertTrue("X-Custom: ok" in wireReq, wireReq)
+    }
+
+    @Test fun ipv6HostHeaderIsNotDoubleBracketedAndIpLiteralsOmitTlsSni() = runTest {
+        val v6 = IpAddress.parse("2606:4700:4700::1111")!!
+        val v4 = IpAddress.parse("1.1.1.1")!!
+        val okResponse = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        val transport = RecordingTransport(
+            mapOf(
+                v6.toString() to okResponse,
+                v4.toString() to okResponse,
+            ),
+        )
+        val fetcher = PinnedHttpFetcher(transport)
+
+        // 1. HTTPS IPv6 literal on default port: single brackets in Host, useTls=true, SNI omitted.
+        val r1 = fetcher.get(Url("https://[2606:4700:4700::1111]/dns-query"), listOf(v6), 1024)
+        assertEquals(200, r1.status)
+        val o1 = transport.opened.last()
+        assertTrue(o1.useTls, "HTTPS IPv6 literal must enable TLS")
+        assertNull(o1.tlsServerName, "RFC 6066 forbids IP literals in TLS SNI")
+        assertEquals(443, o1.port)
+        val req1 = o1.request.toString()
+        assertTrue("Host: [2606:4700:4700::1111]\r\n" in req1, req1)
+        assertFalse("[[" in req1, "IPv6 Host header must not be double-bracketed: $req1")
+
+        // 2. HTTPS IPv6 literal with explicit non-default port.
+        val r2 = fetcher.get(Url("https://[2606:4700:4700::1111]:8443/path"), listOf(v6), 1024)
+        assertEquals(200, r2.status)
+        val o2 = transport.opened.last()
+        assertTrue(o2.useTls)
+        assertNull(o2.tlsServerName)
+        assertEquals(8443, o2.port)
+        assertTrue("Host: [2606:4700:4700::1111]:8443\r\n" in o2.request.toString(), o2.request.toString())
+
+        // 3. HTTPS IPv4 literal: useTls=true, SNI omitted.
+        val r3 = fetcher.get(Url("https://1.1.1.1/status"), listOf(v4), 1024)
+        assertEquals(200, r3.status)
+        val o3 = transport.opened.last()
+        assertTrue(o3.useTls, "HTTPS IPv4 literal must enable TLS")
+        assertNull(o3.tlsServerName, "RFC 6066 forbids IPv4 literals in TLS SNI")
+        assertTrue("Host: 1.1.1.1\r\n" in o3.request.toString(), o3.request.toString())
+
+        // 4. Plain HTTP IPv6 literal: useTls=false, SNI omitted, single brackets in Host.
+        val r4 = fetcher.get(Url("http://[2606:4700:4700::1111]:8080/plain"), listOf(v6), 1024)
+        assertEquals(200, r4.status)
+        val o4 = transport.opened.last()
+        assertFalse(o4.useTls)
+        assertNull(o4.tlsServerName)
+        assertTrue("Host: [2606:4700:4700::1111]:8080\r\n" in o4.request.toString(), o4.request.toString())
+
+        // 5. HTTPS hostname with trailing dot: canonicalized for both Host and SNI.
+        val r5 = fetcher.get(Url("https://Example.COM./ok"), listOf(v4), 1024)
+        assertEquals(200, r5.status)
+        val o5 = transport.opened.last()
+        assertTrue(o5.useTls)
+        assertEquals("example.com", o5.tlsServerName)
+        assertTrue("Host: example.com\r\n" in o5.request.toString(), o5.request.toString())
+        assertEquals("::1", Origin.canonicalHost("[::1]."))
+    }
+
+    @Test fun outerTimeoutCancellationPropagatesInsteadOfBeingSwallowed() = runTest {
+        var openAttempts = 0
+        val hangingConnect = object : PinnedTransport {
+            override suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection =
+                open(address, port, useTls = tlsServerName != null, tlsServerName = tlsServerName)
+
+            override suspend fun open(
+                address: IpAddress,
+                port: Int,
+                useTls: Boolean,
+                tlsServerName: String?,
+            ): PinnedConnection {
+                openAttempts++
+                awaitCancellation()
+            }
+        }
+        val ips = listOf(
+            IpAddress.parse("93.184.215.70")!!,
+            IpAddress.parse("93.184.215.71")!!,
+            IpAddress.parse("93.184.215.72")!!,
+        )
+        val fetcher = PinnedHttpFetcher(hangingConnect, connectTimeoutMillis = 5_000, requestTimeoutMillis = 5_000)
+        assertFailsWith<TimeoutCancellationException> {
+            withTimeout(100) {
+                fetcher.get(Url("https://example.com/"), ips, 1024)
+            }
+        }
+        assertEquals(1, openAttempts, "outer timeout must propagate instead of continuing to the next IP")
+
+        var closed = false
+        val hangingRead = PinnedTransport { _, _, _ ->
+            object : PinnedConnection {
+                override suspend fun write(bytes: ByteArray) = Unit
+                override suspend fun read(max: Int): ByteArray? = awaitCancellation()
+                override fun close() {
+                    closed = true
+                }
+            }
+        }
+        val exchangeFetcher = PinnedHttpFetcher(hangingRead, connectTimeoutMillis = 5_000, requestTimeoutMillis = 5_000)
+        assertFailsWith<TimeoutCancellationException> {
+            withTimeout(100) {
+                exchangeFetcher.get(Url("https://example.com/"), listOf(ips.first()), 1024)
+            }
+        }
+        assertTrue(closed, "connection must be closed when outer timeout cancels exchange")
+    }
+
+    @Test fun connectBudgetCapsCumulativeAttemptsAcrossManyIps() = runTest {
+        val manyIps = (1..20).map { IpAddress.parse("93.184.215.$it")!! }
+        var hangingAttempts = 0
+        val hangingTransport = PinnedTransport { _, _, _ ->
+            hangingAttempts++
+            delay(10_000)
+            error("unreachable")
+        }
+        val hangingFetcher = PinnedHttpFetcher(hangingTransport, connectTimeoutMillis = 500)
+        assertFailsWith<IOException> {
+            hangingFetcher.get(Url("https://example.com/"), manyIps, 1024)
+        }
+        assertTrue(hangingAttempts <= 2, "cumulative connect budget must cap hanging attempts, got $hangingAttempts")
+
+        var refusedAttempts = 0
+        val refusingTransport = PinnedTransport { _, _, _ ->
+            refusedAttempts++
+            throw IOException("connection refused")
+        }
+        val refusingFetcher = PinnedHttpFetcher(refusingTransport, connectTimeoutMillis = 500)
+        assertFailsWith<IOException> {
+            refusingFetcher.get(Url("https://example.com/"), manyIps, 1024)
+        }
+        assertEquals(8, refusedAttempts, "connect attempts must be capped across many IPs")
     }
 }

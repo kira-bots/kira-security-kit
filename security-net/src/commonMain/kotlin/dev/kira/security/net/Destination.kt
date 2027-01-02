@@ -71,7 +71,8 @@ data class Origin(val scheme: String, val host: String, val port: Int) {
         fun parse(url: String): Origin? = runCatching { of(Url(url)) }.getOrNull()
 
         /** Lowercase, no trailing dot, no IPv6 brackets. */
-        fun canonicalHost(host: String): String = host.trim().removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
+        fun canonicalHost(host: String): String =
+            host.trim().trimEnd('.').removePrefix("[").removeSuffix("]").trimEnd('.').lowercase()
     }
 }
 

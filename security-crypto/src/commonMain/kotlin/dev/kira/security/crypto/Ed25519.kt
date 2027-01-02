@@ -31,7 +31,7 @@ object Ed25519 {
         if (signature.size != SIGNATURE_BYTES || publicKey.size != PUBLIC_KEY_BYTES) return false
         ready()
         return try {
-            Signature.verifyDetached(signature.toUByteArray(), message.toUByteArray(), publicKey.toUByteArray())
+            Signature.verifyDetached(signature.asUByteArray(), message.asUByteArray(), publicKey.asUByteArray())
             true
         } catch (_: InvalidSignatureException) {
             false
@@ -43,19 +43,19 @@ object Ed25519 {
     suspend fun generateKeyPair(): KeyPair {
         ready()
         val pair = Signature.keypair()
-        return KeyPair(pair.publicKey.toByteArray(), pair.secretKey.toByteArray())
+        return KeyPair(pair.publicKey.asByteArray(), pair.secretKey.asByteArray())
     }
 
     /** A deterministic key pair from a 32-byte seed (RFC 8032 test vectors use seeds). */
     suspend fun keyPairFromSeed(seed: ByteArray): KeyPair {
         require(seed.size == 32) { "an Ed25519 seed is 32 bytes" }
         ready()
-        val pair = Signature.seedKeypair(seed.toUByteArray())
-        return KeyPair(pair.publicKey.toByteArray(), pair.secretKey.toByteArray())
+        val pair = Signature.seedKeypair(seed.asUByteArray())
+        return KeyPair(pair.publicKey.asByteArray(), pair.secretKey.asByteArray())
     }
 
     suspend fun sign(message: ByteArray, secretKey: ByteArray): ByteArray {
         ready()
-        return Signature.detached(message.toUByteArray(), secretKey.toUByteArray()).toByteArray()
+        return Signature.detached(message.asUByteArray(), secretKey.asUByteArray()).asByteArray()
     }
 }

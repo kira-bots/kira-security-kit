@@ -126,7 +126,7 @@ class AndroidKeystoreSecretStore(
             .mapNotNull { f -> runCatching { decodeName(f.name) }.getOrNull() }
             .filter { it.startsWith(prefix) }
             .sorted()
-            .map(::SecretRef)
+            .mapNotNull { runCatching { SecretRef(it) }.getOrNull() }
     }
 
     private suspend fun <T> locked(block: () -> T): T = withContext(io) { mutex.withLock { block() } }

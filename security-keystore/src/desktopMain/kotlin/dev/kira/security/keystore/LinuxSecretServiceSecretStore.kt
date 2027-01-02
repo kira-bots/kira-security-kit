@@ -71,18 +71,28 @@ class LinuxSecretServiceSecretStore(
             val list = Lib.secret.secret_password_searchv_sync(Lib.schema, attrs, SEARCH_ALL, null, error)
             throwIfError(error, "search")
             val refs = mutableListOf<String>()
-            var node = list
-            while (node != null) {
-                val item = node.getPointer(0)
-                val table = Lib.secret.secret_retrievable_get_attributes(item)
-                if (table != null) {
-                    Lib.glib.g_hash_table_lookup(table, Lib.cstr(ATTR_REF))?.let { refs += it.getString(0) }
-                    Lib.glib.g_hash_table_unref(table)
+            val refAttrKey = Lib.cstr(ATTR_REF)
+            try {
+                var node = list
+                while (node != null) {
+                    val item = node.getPointer(0)
+                    val table = Lib.secret.secret_retrievable_get_attributes(item)
+                    if (table != null) {
+                        try {
+                            Lib.glib.g_hash_table_lookup(table, refAttrKey)?.let { refs += it.getString(0) }
+                        } finally {
+                            Lib.glib.g_hash_table_unref(table)
+                        }
+                    }
+                    node = node.getPointer(Native.POINTER_SIZE.toLong())
                 }
-                node = node.getPointer(Native.POINTER_SIZE.toLong())
+            } finally {
+                if (list != null) Lib.glib.g_list_free_full(list, Lib.gObjectUnref)
+                refAttrKey.close()
             }
-            if (list != null) Lib.glib.g_list_free_full(list, Lib.gObjectUnref)
-            refs.filter { it.startsWith(prefix) }.sorted().map(::SecretRef)
+            refs.filter { it.startsWith(prefix) }
+                .sorted()
+                .mapNotNull { runCatching { SecretRef(it) }.getOrNull() }
         }
     }
 

@@ -57,6 +57,7 @@ import platform.Security.SecAccessControlCreateWithFlags
 import platform.Security.SecItemAdd
 import platform.Security.SecItemCopyMatching
 import platform.Security.SecItemDelete
+import platform.Security.SecItemUpdate
 import platform.Security.errSecAuthFailed
 import platform.Security.errSecInteractionNotAllowed
 import platform.Security.errSecItemNotFound
@@ -113,6 +114,7 @@ class IosUserPresenceVault(
         val result = evaluate(context, reason)
         if (result is UserAuthResult.Success) {
             contextMutex.withLock {
+                lastContext?.invalidate()
                 lastContext = context
                 lastAuthenticatedMark = TimeSource.Monotonic.markNow()
             }
@@ -122,6 +124,15 @@ class IosUserPresenceVault(
 
     override suspend fun seal(ref: SecretRef, value: ByteArray, reason: String): UserAuthResult<Unit> {
         if (availability() != UserAuthAvailability.AVAILABLE) return UserAuthResult.Failed("no passcode is set on this device")
+        val context = freshContext() ?: LAContext().also { fresh ->
+            val auth = evaluate(fresh, reason)
+            if (auth !is UserAuthResult.Success) return auth.notSuccess()
+            contextMutex.withLock {
+                lastContext?.invalidate()
+                lastContext = fresh
+                lastAuthenticatedMark = TimeSource.Monotonic.markNow()
+            }
+        }
         return onIo {
             val access = SecAccessControlCreateWithFlags(
                 null,
@@ -130,11 +141,40 @@ class IosUserPresenceVault(
                 null,
             ) ?: return@onIo UserAuthResult.Failed("could not create the access control")
             val data = cfData(value)
+            val bridged = CFBridgingRetain(context)
             try {
-                deleteItem(ref)
-                val status = withQuery(ref, kSecValueData to data, kSecAttrAccessControl to access) { SecItemAdd(it, null) }
-                if (status == errSecSuccess) UserAuthResult.Success(Unit) else UserAuthResult.Failed("keychain add failed with OSStatus $status")
+                // Atomically update an existing item in place before falling back to SecItemAdd so an
+                // existing secret (e.g. STORE_KEY_LOCKED) is never deleted prior to replacement succeeding.
+                val update = CFDictionaryCreateMutable(
+                    null,
+                    1.convert(),
+                    kCFTypeDictionaryKeyCallBacks.ptr,
+                    kCFTypeDictionaryValueCallBacks.ptr,
+                )!!
+                CFDictionaryAddValue(update, kSecValueData, data)
+                var status = try {
+                    withQuery(ref, kSecUseAuthenticationContext to bridged) { query ->
+                        SecItemUpdate(query, update)
+                    }
+                } finally {
+                    CFRelease(update)
+                }
+                if (status == errSecItemNotFound) {
+                    status = withQuery(
+                        ref,
+                        kSecValueData to data,
+                        kSecAttrAccessControl to access,
+                        kSecUseAuthenticationContext to bridged,
+                    ) { SecItemAdd(it, null) }
+                }
+                when (status) {
+                    errSecSuccess -> UserAuthResult.Success(Unit)
+                    errSecUserCanceled -> UserAuthResult.Cancelled
+                    errSecAuthFailed -> UserAuthResult.Failed("the user could not be verified")
+                    else -> UserAuthResult.Failed("keychain seal failed with OSStatus $status")
+                }
             } finally {
+                bridged?.let(::CFRelease)
                 CFRelease(data)
                 CFRelease(access)
             }
@@ -147,6 +187,7 @@ class IosUserPresenceVault(
             val auth = evaluate(fresh, reason)
             if (auth !is UserAuthResult.Success) return auth.notSuccess()
             contextMutex.withLock {
+                lastContext?.invalidate()
                 lastContext = fresh
                 lastAuthenticatedMark = TimeSource.Monotonic.markNow()
             }

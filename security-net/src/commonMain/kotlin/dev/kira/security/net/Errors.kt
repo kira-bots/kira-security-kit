@@ -7,6 +7,7 @@ import io.ktor.client.statement.HttpResponse
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.io.IOException
 
 /** Thrown by broker clients when the policy or the SSRF guard blocks a request. Maps to [NetError.Policy]. */
@@ -19,6 +20,8 @@ fun Throwable.toNetError(): NetError {
     for (t in chain) {
         when (t) {
             is EgressDeniedException -> return NetError.Policy("${t.reason}")
+            is TimeoutCancellationException ->
+                return NetError.Network("Connection timed out — host unreachable or port blocked")
             is CancellationException -> return NetError.Cancelled
             else -> Unit
         }
@@ -125,7 +128,7 @@ private fun isTransportFailure(t: Throwable): Boolean {
 }
 
 private fun isTimeoutFailure(t: Throwable): Boolean {
-    if (t is HttpRequestTimeoutException || t is ConnectTimeoutException || t is SocketTimeoutException) {
+    if (t is TimeoutCancellationException || t is HttpRequestTimeoutException || t is ConnectTimeoutException || t is SocketTimeoutException) {
         return true
     }
     val simpleName = t::class.simpleName.orEmpty()
@@ -161,8 +164,14 @@ private fun sanitizeErrorDetail(raw: String?): String? {
             else -> "Network connection failed"
         }
     }
-    // Strip query strings that might carry tokens or credentials in raw exception messages.
-    val scrubbed = QUERY_PARAM_REGEX.replace(collapsed, "?<redacted>")
+    // Strip query strings, URL userinfo, and Bearer tokens that might leak credentials in raw exception messages.
+    val scrubbed = BEARER_TOKEN_REGEX.replace(
+        USERINFO_REGEX.replace(
+            QUERY_PARAM_REGEX.replace(collapsed, "?<redacted>"),
+            "://<redacted>@",
+        ),
+        "Bearer <redacted>",
+    )
     return scrubbed.take(200)
 }
 
@@ -192,6 +201,8 @@ private val TLS_EXCEPTION_NAMES = setOf(
 )
 
 private val QUERY_PARAM_REGEX = Regex("""\?[^\s)\]]+""")
+private val USERINFO_REGEX = Regex("""://[^/\s@]+@""")
+private val BEARER_TOKEN_REGEX = Regex("""\bbearer\s+\S+""", RegexOption.IGNORE_CASE)
 
 /** Maps an unsuccessful HTTP status to a [NetError]; null for 1xx–3xx and 2xx responses. */
 fun HttpResponse.statusToNetError(): NetError? {

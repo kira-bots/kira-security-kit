@@ -163,11 +163,21 @@ fun installNativePinnedHttpTransport(
     ) -> Unit,
     cancel: (requestId: String) -> Unit,
 ) {
-    iosPinnedTransportOverride = PinnedTransport { address, port, tlsServerName ->
-        SwiftPinnedConnection(
+    iosPinnedTransportOverride = object : PinnedTransport {
+        override suspend fun open(address: IpAddress, port: Int, tlsServerName: String?): PinnedConnection =
+            open(address = address, port = port, useTls = tlsServerName != null, tlsServerName = tlsServerName)
+
+        override suspend fun open(
+            address: IpAddress,
+            port: Int,
+            useTls: Boolean,
+            tlsServerName: String?,
+        ): PinnedConnection = SwiftPinnedConnection(
             address = address.toString(),
             port = port,
-            tlsServerName = tlsServerName,
+            // Legacy Swift bridge enables TLS when tlsServerName != null; keep TLS enabled for IP literals
+            // by passing the unbracketed IP string when useTls is true and SNI was omitted.
+            tlsServerName = if (useTls) (tlsServerName ?: address.toString()) else null,
             start = start,
             cancel = cancel,
         )
@@ -191,6 +201,7 @@ private class SwiftPinnedConnection(
     ) -> Unit,
     private val cancel: (requestId: String) -> Unit,
 ) : PinnedConnection {
+    private val stateLock = SecurityLock()
     private var requestId: String? = null
     private var responseBytes: ByteArray = ByteArray(0)
     private var readOffset: Int = 0
@@ -201,7 +212,7 @@ private class SwiftPinnedConnection(
             pinnedReqSeq += 1L
             "pinned-$pinnedReqSeq"
         }
-        requestId = id
+        stateLock.withLock { requestId = id }
         val requestB64 = Base64.encode(bytes)
         val rawResponseB64 = suspendCancellableCoroutine<String> { cont ->
             val doneLock = SecurityLock()
@@ -259,8 +270,11 @@ private class SwiftPinnedConnection(
     }
 
     override fun close() {
-        val id = requestId ?: return
-        requestId = null
+        val id = stateLock.withLock {
+            val current = requestId
+            requestId = null
+            current
+        } ?: return
         runCatching { cancel(id) }
     }
 
@@ -303,7 +317,7 @@ actual fun systemHostResolver(): HostResolver = HostResolver { host ->
             }
             out.distinct()
         } finally {
-            freeaddrinfo(result.value)
+            result.value?.let(::freeaddrinfo)
         }
     }
 }
